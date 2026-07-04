@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>BREAKOUT</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: "Courier New", monospace;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+  }
+  #game-wrap {
+    position: relative;
+    width: 480px;
+    height: 640px;
+    max-width: 100vw;
+    max-height: 100vh;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: #000;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="game" width="480" height="640"></canvas>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  // ===== Canvas 与常量 =====
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var W = 480, H = 640;
+
+  // 砖块配置：8 列 x 5 行
+  var BRICK_COLS = 8;
+  var BRICK_ROWS = 5;
+  var BRICK_W = 54;
+  var BRICK_H = 20;
+  var BRICK_GAP = 4;
+  var BRICK_OFFSET_TOP = 60;
+  var BRICK_OFFSET_LEFT = (W - (BRICK_COLS * BRICK_W + (BRICK_COLS - 1) * BRICK_GAP)) / 2;
+
+  // 每行配色 + 分值（从上到下：红橙黄绿青，分高到低）
+  var ROW_COLORS = ["#ff3838", "#ff9f1c", "#ffe44d", "#3ddc4a", "#3ad7ff"];
+  var ROW_SCORES = [50, 40, 30, 20, 10];
+
+  // 挡板
+  var PADDLE_W = 80;
+  var PADDLE_H = 12;
+  var PADDLE_Y = H - 40;
+  var PADDLE_SPEED = 7;
+
+  // 球
+  var BALL_R = 6;
+  var BALL_BASE_SPEED = 4.2;
+  var BALL_MAX_SPEED = 8.5;
+
+  // 命数
+  var LIVES = 3;
+
+  // 颜色
+  var COL_BG = "#000000";
+  var COL_PADDLE = "#e8e8e8";
+  var COL_BALL = "#ffffff";
+  var COL_TEXT = "#ffffff";
+  var COL_BORDER = "#2a2a2a";
+
+  // ===== 游戏状态 =====
+  var STATE_PLAYING = "playing";
+  var STATE_PAUSED = "paused";
+  var STATE_GAMEOVER = "gameover";
+  var STATE_WIN = "win";
+
+  var gameState = STATE_PLAYING;
+  var score = 0;
+  var lives = LIVES;
+  var highScore = 0;
+  var bricksLeft = 0;
+
+  // 挡板位置（中心 x）
+  var paddleX = W / 2;
+  // 球
+  var ball = { x: W / 2, y: PADDLE_Y - BALL_R, vx: 0, vy: 0, stuck: true };
+  // 砖块二维数组：{ alive, color, score }
+  var bricks = [];
+
+  // 输入
+  var keys = { left: false, right: false };
+  var mouseControl = false;
+  var mouseX = W / 2;
+
+  // 音效
+  var audioCtx = null;
+
+  // ===== 音效（Web Audio API 合成 8-bit） =====
+  function initAudio() {
+    if (audioCtx) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    } catch (e) { audioCtx = null; }
+  }
+
+  function beep(freq, duration, type, vol) {
+    if (!audioCtx) return;
+    type = type || "square";
+    vol = (typeof vol === "number") ? vol : 0.08;
+    var osc = audioCtx.createOscillator();
+    var gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.value = vol;
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    var now = audioCtx.currentTime;
+    osc.start(now);
+    // 短促衰减
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.stop(now + duration);
+  }
+
+  function sndPaddle() { beep(440, 0.05, "square", 0.06); }
+  function sndBrick() { beep(660, 0.05, "square", 0.05); }
+  function sndWall() { beep(300, 0.03, "square", 0.04); }
+  function sndLose() {
+    // 下降音
+    if (!audioCtx) return;
+    var osc = audioCtx.createOscillator();
+    var gain = audioCtx.createGain();
+    osc.type = "square";
+    osc.frequency.setValueAtTime(400, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(80, audioCtx.currentTime + 0.5);
+    gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.5);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(); osc.stop(audioCtx.currentTime + 0.5);
+  }
+  function sndWin() {
+    // 上行音阶
+    if (!audioCtx) return;
+    var notes = [523, 659, 784, 1047];
+    notes.forEach(function (f, i) {
+      setTimeout(function () { beep(f, 0.12, "square", 0.07); }, i * 110);
+    });
+  }
+  function sndGameOver() {
+    // 下行音阶
+    if (!audioCtx) return;
+    var notes = [392, 330, 262, 196];
+    notes.forEach(function (f, i) {
+      setTimeout(function () { beep(f, 0.18, "square", 0.07); }, i * 160);
+    });
+  }
+
+  // ===== 最高分 =====
+  function loadHighScore() {
+    try {
+      var v = localStorage.getItem("breakout_highscore");
+      highScore = v ? parseInt(v, 10) || 0 : 0;
+    } catch (e) { highScore = 0; }
+  }
+  function saveHighScore() {
+    try {
+      if (score > highScore) {
+        highScore = score;
+        localStorage.setItem("breakout_highscore", String(highScore));
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // ===== 初始化砖块 =====
+  function buildBricks() {
+    bricks = [];
+    bricksLeft = 0;
+    for (var r = 0; r < BRICK_ROWS; r++) {
+      var row = [];
+      for (var c = 0; c < BRICK_COLS; c++) {
+        row.push({ alive: true, color: ROW_COLORS[r], score: ROW_SCORES[r] });
+        bricksLeft++;
+      }
+      bricks.push(row);
+    }
+  }
+
+  // ===== 重置一局 =====
+  function resetGame() {
+    score = 0;
+    lives = LIVES;
+    buildBricks();
+    resetBallOnPaddle();
+    gameState = STATE_PLAYING;
+  }
+
+  function resetBallOnPaddle() {
+    paddleX = W / 2;
+    ball.x = paddleX;
+    ball.y = PADDLE_Y - BALL_R - 1;
+    ball.vx = 0;
+    ball.vy = 0;
+    ball.stuck = true;
+  }
+
+  function launchBall() {
+    if (!ball.stuck) return;
+    var speed = BALL_BASE_SPEED;
+    // 略带随机角度向上发射
+    var angle = (-Math.PI / 2) + (Math.random() * 0.6 - 0.3); // 接近正上方
+    ball.vx = Math.cos(angle) * speed;
+    ball.vy = Math.sin(angle) * speed;
+    ball.stuck = false;
+  }
+
+  // 当前球速（用于加速逻辑）
+  function currentSpeed() {
+    return Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+  }
+
+  // 根据剩余砖块加速球
+  function adjustBallSpeed() {
+    var total = BRICK_COLS * BRICK_ROWS;
+    var ratio = bricksLeft / total; // 1 -> 0
+    // 从基础速度线性加速到最大速度
+    var target = BALL_BASE_SPEED + (BALL_MAX_SPEED - BALL_BASE_SPEED) * (1 - ratio);
+    var cur = currentSpeed();
+    if (cur === 0) return;
+    var scale = target / cur;
+    ball.vx *= scale;
+    ball.vy *= scale;
+  }
+
+  // ===== 碰撞 =====
+  function rectCircleHit(rx, ry, rw, rh, cx, cy, cr) {
+    var nearestX = Math.max(rx, Math.min(cx, rx + rw));
+    var nearestY = Math.max(ry, Math.min(cy, ry + rh));
+    var dx = cx - nearestX;
+    var dy = cy - nearestY;
+    return (dx * dx + dy * dy) < (cr * cr);
+  }
+
+  // ===== 更新逻辑 =====
+  function update() {
+    if (gameState !== STATE_PLAYING) return;
+
+    // 挡板移动
+    if (mouseControl) {
+      paddleX = mouseX;
+    } else {
+      if (keys.left) paddleX -= PADDLE_SPEED;
+      if (keys.right) paddleX += PADDLE_SPEED;
+    }
+    // 限制范围
+    var half = PADDLE_W / 2;
+    if (paddleX < half) paddleX = half;
+    if (paddleX > W - half) paddleX = W - half;
+
+    // 球贴在挡板上
+    if (ball.stuck) {
+      ball.x = paddleX;
+      ball.y = PADDLE_Y - BALL_R - 1;
+      return;
+    }
+
+    // 球移动
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    // 左右墙
+    if (ball.x - BALL_R < 0) {
+      ball.x = BALL_R;
+      ball.vx = -ball.vx;
+      sndWall();
+    } else if (ball.x + BALL_R > W) {
+      ball.x = W - BALL_R;
+      ball.vx = -ball.vx;
+      sndWall();
+    }
+    // 上墙
+    if (ball.y - BALL_R < 0) {
+      ball.y = BALL_R;
+      ball.vy = -ball.vy;
+      sndWall();
+    }
+
+    // 掉底失球
+    if (ball.y - BALL_R > H) {
+      lives--;
+      sndLose();
+      if (lives <= 0) {
+        var newRecord = saveHighScore();
+        gameState = STATE_GAMEOVER;
+        _gameOverNewRecord = newRecord;
+      } else {
+        resetBallOnPaddle();
+      }
+      return;
+    }
+
+    // 挡板碰撞
+    if (ball.vy > 0 && rectCircleHit(paddleX - half, PADDLE_Y, PADDLE_W, PADDLE_H, ball.x, ball.y, BALL_R)) {
+      // 根据击中挡板的位置决定反弹角度
+      var hit = (ball.x - paddleX) / half; // -1 ~ 1
+      // 限制角度：最大约 60 度偏移
+      var maxAngle = Math.PI / 3;
+      var angle = hit * maxAngle;
+      var sp = Math.max(currentSpeed(), BALL_BASE_SPEED);
+      ball.vx = Math.sin(angle) * sp;
+      ball.vy = -Math.cos(angle) * sp;
+      ball.y = PADDLE_Y - BALL_R - 1;
+      sndPaddle();
+    }
+
+    // 砖块碰撞
+    for (var r = 0; r < BRICK_ROWS; r++) {
+      for (var c = 0; c < BRICK_COLS; c++) {
+        var b = bricks[r][c];
+        if (!b.alive) continue;
+        var bx = BRICK_OFFSET_LEFT + c * (BRICK_W + BRICK_GAP);
+        var by = BRICK_OFFSET_TOP + r * (BRICK_H + BRICK_GAP);
+        if (rectCircleHit(bx, by, BRICK_W, BRICK_H, ball.x, ball.y, BALL_R)) {
+          b.alive = false;
+          bricksLeft--;
+          score += b.score;
+          sndBrick();
+          // 判定反弹方向：比较球中心相对砖块的位置
+          var bcx = bx + BRICK_W / 2;
+          var bcy = by + BRICK_H / 2;
+          var ox = Math.abs(ball.x - bcx) / (BRICK_W / 2);
+          var oy = Math.abs(ball.y - bcy) / (BRICK_H / 2);
+          if (ox > oy) {
+            ball.vx = -ball.vx;
+          } else {
+            ball.vy = -ball.vy;
+          }
+          adjustBallSpeed();
+          if (bricksLeft <= 0) {
+            var nr = saveHighScore();
+            gameState = STATE_WIN;
+            _gameOverNewRecord = nr;
+            sndWin();
+            return;
+          }
+          // 一次只处理一块砖
+          return;
+        }
+      }
+    }
+  }
+
+  var _gameOverNewRecord = false;
+
+  // ===== 绘制 =====
+  function drawRect(x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+  }
+
+  function drawText(text, x, y, size, color, align) {
+    ctx.fillStyle = color || COL_TEXT;
+    ctx.font = size + "px 'Courier New', monospace";
+    ctx.textAlign = align || "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(text, x, y);
+  }
+
+  function render() {
+    // 清屏
+    drawRect(0, 0, W, H, COL_BG);
+
+    // 顶部分数与命数
+    drawText("SCORE " + score, 12, 24, 16, COL_TEXT, "left");
+    drawText("HI " + highScore, W / 2, 24, 16, "#9a9a9a", "center");
+    drawText("LIVES " + lives, W - 12, 24, 16, COL_TEXT, "right");
+
+    // 顶部分隔线
+    drawRect(0, 34, W, 2, COL_BORDER);
+
+    // 砖块
+    for (var r = 0; r < BRICK_ROWS; r++) {
+      for (var c = 0; c < BRICK_COLS; c++) {
+        var b = bricks[r][c];
+        if (!b.alive) continue;
+        var bx = BRICK_OFFSET_LEFT + c * (BRICK_W + BRICK_GAP);
+        var by = BRICK_OFFSET_TOP + r * (BRICK_H + BRICK_GAP);
+        drawRect(bx, by, BRICK_W, BRICK_H, b.color);
+        // 复古高光：顶部一条亮线
+        drawRect(bx, by, BRICK_W, 2, "rgba(255,255,255,0.35)");
+        drawRect(bx, by + BRICK_H - 2, BRICK_W, 2, "rgba(0,0,0,0.35)");
+      }
+    }
+
+    // 挡板
+    drawRect(paddleX - PADDLE_W / 2, PADDLE_Y, PADDLE_W, PADDLE_H, COL_PADDLE);
+    drawRect(paddleX - PADDLE_W / 2, PADDLE_Y, PADDLE_W, 2, "rgba(255,255,255,0.5)");
+
+    // 球
+    ctx.beginPath();
+    ctx.fillStyle = COL_BALL;
+    ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.closePath();
+
+    // 状态画面
+    if (gameState === STATE_PAUSED) {
+      drawOverlay();
+      drawText("PAUSED", W / 2, H / 2 - 10, 36, COL_TEXT, "center");
+      drawText("PRESS P TO RESUME", W / 2, H / 2 + 24, 14, "#9a9a9a", "center");
+    } else if (gameState === STATE_GAMEOVER) {
+      drawOverlay();
+      drawText("GAME OVER", W / 2, H / 2 - 30, 40, "#ff3838", "center");
+      drawText("SCORE " + score, W / 2, H / 2 + 10, 18, COL_TEXT, "center");
+      if (_gameOverNewRecord) {
+        drawText("NEW RECORD!", W / 2, H / 2 + 38, 16, "#ffe44d", "center");
+      } else {
+        drawText("HI " + highScore, W / 2, H / 2 + 38, 16, "#9a9a9a", "center");
+      }
+      drawText("PRESS SPACE TO RESTART", W / 2, H / 2 + 76, 14, "#9a9a9a", "center");
+    } else if (gameState === STATE_WIN) {
+      drawOverlay();
+      drawText("YOU WIN!", W / 2, H / 2 - 30, 40, "#3ddc4a", "center");
+      drawText("SCORE " + score, W / 2, H / 2 + 10, 18, COL_TEXT, "center");
+      if (_gameOverNewRecord) {
+        drawText("NEW RECORD!", W / 2, H / 2 + 38, 16, "#ffe44d", "center");
+      } else {
+        drawText("HI " + highScore, W / 2, H / 2 + 38, 16, "#9a9a9a", "center");
+      }
+      drawText("PRESS SPACE TO RESTART", W / 2, H / 2 + 76, 14, "#9a9a9a", "center");
+    }
+
+    // 球未发射时的提示
+    if (gameState === STATE_PLAYING && ball.stuck) {
+      drawText("PRESS SPACE TO LAUNCH", W / 2, PADDLE_Y - 24, 12, "#9a9a9a", "center");
+    }
+  }
+
+  function drawOverlay() {
+    ctx.fillStyle = "rgba(0,0,0,0.7)";
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ===== 主循环 =====
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // ===== 输入事件 =====
+  window.addEventListener("keydown", function (e) {
+    initAudio();
+    var k = e.key;
+    if (k === "ArrowLeft" || k === "a" || k === "A") {
+      keys.left = true; mouseControl = false;
+    } else if (k === "ArrowRight" || k === "d" || k === "D") {
+      keys.right = true; mouseControl = false;
+    } else if (k === " " || k === "Spacebar") {
+      e.preventDefault();
+      if (gameState === STATE_PLAYING) {
+        if (ball.stuck) {
+          launchBall();
+        }
+        // 飞行中空格不做任何事（避免误触暂停）
+      } else if (gameState === STATE_GAMEOVER || gameState === STATE_WIN) {
+        resetGame();
+      }
+    } else if (k === "p" || k === "P") {
+      if (gameState === STATE_PLAYING) {
+        gameState = STATE_PAUSED;
+      } else if (gameState === STATE_PAUSED) {
+        gameState = STATE_PLAYING;
+      }
+    }
+  });
+
+  window.addEventListener("keyup", function (e) {
+    var k = e.key;
+    if (k === "ArrowLeft" || k === "a" || k === "A") keys.left = false;
+    else if (k === "ArrowRight" || k === "d" || k === "D") keys.right = false;
+  });
+
+  // 鼠标控制
+  canvas.addEventListener("mousemove", function (e) {
+    var rect = canvas.getBoundingClientRect();
+    var scale = W / rect.width;
+    mouseX = (e.clientX - rect.left) * scale;
+    mouseControl = true;
+  });
+
+  canvas.addEventListener("mousedown", function (e) {
+    initAudio();
+    e.preventDefault();
+    if (gameState === STATE_PLAYING && ball.stuck) {
+      launchBall();
+    } else if (gameState === STATE_GAMEOVER || gameState === STATE_WIN) {
+      resetGame();
+    }
+  });
+
+  // 触屏支持（额外赠送，不影响桌面体验）
+  canvas.addEventListener("touchmove", function (e) {
+    e.preventDefault();
+    if (e.touches.length > 0) {
+      var rect = canvas.getBoundingClientRect();
+      var scale = W / rect.width;
+      mouseX = (e.touches[0].clientX - rect.left) * scale;
+      mouseControl = true;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("touchstart", function (e) {
+    initAudio();
+    e.preventDefault();
+    if (e.touches.length > 0) {
+      var rect = canvas.getBoundingClientRect();
+      var scale = W / rect.width;
+      mouseX = (e.touches[0].clientX - rect.left) * scale;
+      mouseControl = true;
+    }
+    if (gameState === STATE_PLAYING && ball.stuck) {
+      launchBall();
+    } else if (gameState === STATE_GAMEOVER || gameState === STATE_WIN) {
+      resetGame();
+    }
+  }, { passive: false });
+
+  // ===== 启动 =====
+  loadHighScore();
+  resetGame();
+  loop();
+})();
+</script>
+</body>
+</html>
